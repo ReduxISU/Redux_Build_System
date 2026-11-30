@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import re
+import tarfile
 import tempfile
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -51,7 +53,24 @@ class DotnetEngine(Engine):
     ]
 
     def audit(self, ctx: RunContext) -> Fragment:
-        result = self._exec(
+        """List vulnerable packages; on a pull request, fail only on what the PR adds (#14).
+
+        `dotnet list package` exits 0 whether or not it found anything, so the document — not
+        the exit code — decides."""
+        result = self._list_vulnerable(ctx)
+        findings = _safe(_audit_findings, result.out)
+        if not findings:
+            return self._fragment("audit", ctx, result, "no known vulnerabilities")
+        return self._audit_against_base(
+            ctx,
+            result,
+            findings,
+            _severity_summary,
+            lambda ref: self._base_audit(ctx, ref),
+        )
+
+    def _list_vulnerable(self, ctx: RunContext) -> CmdResult:
+        return self._exec(
             self._dotnet(
                 ctx,
                 "list",
@@ -65,14 +84,48 @@ class DotnetEngine(Engine):
             echo=False,
             merge_stderr=False,
         )
-        findings = _safe(_audit_findings, result.out)
-        # `dotnet list package` exits 0 whether or not it found anything, so the document —
-        # not the exit code — decides.
-        status = Status.failure if findings else None
-        summary = (
-            "no known vulnerabilities" if not findings else _severity_summary(findings)
-        )
-        return self._fragment("audit", ctx, result, summary, findings, status)
+
+    def _base_audit(self, ctx: RunContext, ref: str) -> list[Finding] | None:
+        """List `ref`'s vulnerable packages. Unlike a lockfile, NuGet's graph lives in every
+        project file plus the props/targets they import, so the whole tree at `ref` is
+        exported (no history) and restored. None when any step fails."""
+        with tempfile.TemporaryDirectory() as scratch:
+            here = Path(scratch)
+            tarball = here / "base.tar"
+            # See Engine._show for why safe.directory.
+            exported = self._exec(
+                [
+                    "git",
+                    "-c",
+                    "safe.directory=*",
+                    "archive",
+                    "--format=tar",
+                    "-o",
+                    str(tarball),
+                    ref,
+                ],
+                ctx,
+                echo=False,
+                merge_stderr=False,
+            )
+            if not exported.ok:
+                print(f"rbs: cannot export {ref}: {exported.err.strip()}")
+                return None
+            tree = here / "tree"
+            with tarfile.open(tarball) as archive:
+                archive.extractall(tree, filter="data")
+            base = replace(ctx, cwd=tree)
+            print(f"rbs: auditing {ref} to compare")
+            restored = self._exec(self._dotnet(base, "restore"), base, echo=False)
+            if not restored.ok:
+                print(f"rbs: cannot restore {ref}:\n{restored.out.rstrip()}")
+                return None
+            result = self._list_vulnerable(base)
+        try:
+            return _audit_findings(result.out)
+        except (json.JSONDecodeError, AttributeError, TypeError, KeyError):
+            print(f"rbs: listing {ref}'s packages produced no report")
+            return None
 
     def format_check(self, ctx: RunContext) -> Fragment:
         result = self._exec(
