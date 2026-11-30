@@ -48,6 +48,20 @@ class RunContext:
         return self.env.get("GITHUB_REF_NAME", "")
 
     @property
+    def audit_base(self) -> str:
+        """Git ref whose lockfile `audit` compares against, or "" for a full audit.
+
+        `RBS_AUDIT_BASE` names any ref (a local run: `origin/main`). Otherwise a pull request's
+        target branch, which the CI workflow fetches as `origin/<branch>`. A push has neither,
+        so `main` and `push` keep the strict audit.
+        """
+        explicit = self.env.get("RBS_AUDIT_BASE", "")
+        if explicit:
+            return explicit
+        target = self.env.get("GITHUB_BASE_REF", "")
+        return f"origin/{target}" if target else ""
+
+    @property
     def actor(self) -> str:
         # GHCR authenticates on the token alone, so the username only needs to be non-empty.
         return self.env.get("GITHUB_ACTOR") or "github-actions"
