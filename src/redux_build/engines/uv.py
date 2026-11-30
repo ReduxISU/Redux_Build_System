@@ -176,18 +176,8 @@ class UvEngine(Engine):
         to the strict audit rather than guessing."""
         with tempfile.TemporaryDirectory() as scratch:
             for name in ("pyproject.toml", "uv.lock"):
-                # In CI the checkout belongs to the runner's user, not the devcontainer's, and
-                # git refuses an unowned repo unless told it is safe.
-                shown = self._exec(
-                    ["git", "-c", "safe.directory=*", "show", f"{ref}:{name}"],
-                    ctx,
-                    echo=False,
-                    merge_stderr=False,
-                )
-                if not shown.ok:
-                    print(f"rbs: cannot read {name} at {ref}: {shown.err.strip()}")
+                if not self._show(ctx, ref, name, Path(scratch)):
                     return None
-                (Path(scratch) / name).write_text(shown.out, encoding="utf-8")
             print(f"rbs: auditing {ref} to compare")
             _, base, _ = self._pip_audit(ctx, Path(scratch))
         return base

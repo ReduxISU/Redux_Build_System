@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 from redux_build.context import RunContext
@@ -56,18 +58,48 @@ class NpmEngine(Engine):
     ]
 
     def audit(self, ctx: RunContext) -> Fragment:
+        """npm audit what ships; on a pull request, fail only on what the PR adds (#14)."""
+        result = self._npm_audit(ctx)
+        findings = _parse(result, _audit_findings)
+        if not findings:
+            # No findings with a failing exit is a tool error, never a pass: the exit code gates.
+            return self._fragment("audit", ctx, result, "no known vulnerabilities")
+        return self._audit_against_base(
+            ctx,
+            result,
+            findings,
+            _severity_summary,
+            lambda ref: self._base_audit(ctx, ref),
+        )
+
+    def _npm_audit(self, ctx: RunContext) -> CmdResult:
         # --omit=dev scans only what ships, matching the uv engine's --no-dev export.
-        result = self._exec(
+        return self._exec(
             ["npm", "audit", "--omit=dev", "--json"],
             ctx,
             echo=False,
             merge_stderr=False,
         )
-        findings = _parse(result, _audit_findings)
-        summary = (
-            "no known vulnerabilities" if not findings else _severity_summary(findings)
-        )
-        return self._fragment("audit", ctx, result, summary, findings)
+
+    def _base_audit(self, ctx: RunContext, ref: str) -> list[Finding] | None:
+        """npm audit `ref`'s lockfile. npm audit reads only package.json + the lockfile (no
+        node_modules), so those two files are the whole base. None when they cannot be read or
+        the audit produced no document."""
+        with tempfile.TemporaryDirectory() as scratch:
+            here = Path(scratch)
+            for name in ("package.json", "package-lock.json"):
+                if not self._show(ctx, ref, name, here):
+                    return None
+            # The registry and auth the repo audits with apply to the base too.
+            if (ctx.cwd / ".npmrc").is_file():
+                (here / ".npmrc").write_bytes((ctx.cwd / ".npmrc").read_bytes())
+            print(f"rbs: auditing {ref} to compare")
+            result = self._npm_audit(replace(ctx, cwd=here))
+        try:
+            return _audit_findings(result.out)
+        except (json.JSONDecodeError, AttributeError, TypeError, KeyError):
+            print(f"rbs: npm audit of {ref} produced no report")
+            return None
 
     def format_check(self, ctx: RunContext) -> Fragment:
         result = self._exec(
@@ -162,19 +194,40 @@ def _biome_message(diagnostic: dict) -> str:
 
 
 def _audit_findings(raw: str) -> list[Finding]:
+    """One finding per (package, advisory). One per package would let the base comparison
+    mistake a PR that fixes one of a package's two advisories for one that adds one.
+
+    A package flagged only because it depends on another vulnerable package lists names, not
+    advisories, under `via`; it gets a single finding keyed on those names."""
     findings = []
     for name, vulnerability in json.loads(raw).get("vulnerabilities", {}).items():
-        advisory = next(
-            (via for via in vulnerability.get("via", []) if isinstance(via, dict)), {}
-        )
-        findings.append(
-            Finding(
-                message=advisory.get("title") or f"vulnerable dependency `{name}`",
-                location=f"{name}@{vulnerability.get('range', '')}",
-                rule=advisory.get("url", ""),
-                severity=vulnerability.get("severity", ""),
+        location = f"{name}@{vulnerability.get('range', '')}"
+        severity = vulnerability.get("severity", "")
+        vias = vulnerability.get("via", [])
+        advisories = [via for via in vias if isinstance(via, dict)]
+        for advisory in advisories:
+            findings.append(
+                Finding(
+                    message=advisory.get("title") or f"vulnerable dependency `{name}`",
+                    location=location,
+                    rule=advisory.get("url", ""),
+                    severity=advisory.get("severity") or severity,
+                )
             )
-        )
+        if not advisories:
+            through = sorted(via for via in vias if isinstance(via, str))
+            findings.append(
+                Finding(
+                    message=(
+                        f"vulnerable via `{'`, `'.join(through)}`"
+                        if through
+                        else f"vulnerable dependency `{name}`"
+                    ),
+                    location=location,
+                    rule=f"via:{','.join(through)}",
+                    severity=severity,
+                )
+            )
     return _by_severity(findings)
 
 

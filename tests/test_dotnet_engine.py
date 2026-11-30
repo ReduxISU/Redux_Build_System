@@ -1,4 +1,6 @@
+import io
 import json
+import tarfile
 from pathlib import Path
 
 from redux_build.context import RunContext
@@ -354,3 +356,114 @@ def test_collector_requested_with_a_clean_results_directory(tmp_path, monkeypatc
     DotnetEngine({}).unit_test(_ctx(tmp_path))
     assert "XPlat Code Coverage" in seen[0]
     assert "--no-build" not in seen[0]  # instrumentation needs a real build
+
+
+# ── audit against the base branch (#14) ──────────────────────────────────────
+
+
+def _dotnet_doc(*packages):
+    """`(id, advisory)` pairs, each listed under two projects the way a shared transitive
+    package is."""
+    entries = [
+        {
+            "id": package,
+            "resolvedVersion": "1.0.0",
+            "vulnerabilities": [{"severity": "High", "advisoryurl": advisory}],
+        }
+        for package, advisory in packages
+    ]
+    project = {"frameworks": [{"framework": "net10.0", "transitivePackages": entries}]}
+    return json.dumps({"version": 1, "projects": [project, project]})
+
+
+def _dotnet_auditor(head, base, archive_ok=True, restore_ok=True):
+    """Fake `run`: `git archive -o` writes a real one-file tar, restore succeeds or not, and
+    `dotnet list` answers by directory. The repo gets `head`, the exported tree `base`.
+    """
+    calls = []
+
+    def _run(cmd, cwd, **_kwargs):
+        calls.append((cmd, cwd))
+        if cmd[0] == "git":
+            if not archive_ok:
+                return CmdResult(rc=128, out="", duration_s=0.0, err="fatal: bad ref")
+            target = Path(cmd[cmd.index("-o") + 1])
+            with tarfile.open(target, "w") as archive:
+                data = b"<Solution />"
+                info = tarfile.TarInfo("redux.slnx")
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+            return CmdResult(rc=0, out="", duration_s=0.0)
+        if cmd[1] == "restore":
+            assert (cwd / "redux.slnx").is_file()
+            return CmdResult(rc=0 if restore_ok else 1, out="restore", duration_s=0.1)
+        document = head if cwd.name == "repo" else base
+        return CmdResult(rc=0, out=document, duration_s=0.1)
+
+    return _run, calls
+
+
+def _dotnet_repo(tmp_path, env):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "redux.slnx").write_text("<Solution />")
+    return RunContext(cwd=repo, is_github=False, env=env)
+
+
+PR_ENV = {"GITHUB_BASE_REF": "main"}
+
+
+def test_audit_counts_a_package_shared_by_projects_once(tmp_path, monkeypatch):
+    fake, _ = _dotnet_auditor(_dotnet_doc(("Newtonsoft.Json", "GHSA-a")), None)
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = DotnetEngine({}).audit(_dotnet_repo(tmp_path, {}))
+    assert frag.status == Status.failure
+    assert frag.summary == "1 high"
+
+
+def test_audit_compares_against_the_restored_base_tree(tmp_path, monkeypatch):
+    fake, calls = _dotnet_auditor(
+        _dotnet_doc(("Newtonsoft.Json", "GHSA-a")),
+        _dotnet_doc(("Newtonsoft.Json", "GHSA-a"), ("System.Text.Json", "GHSA-b")),
+    )
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = DotnetEngine({}).audit(_dotnet_repo(tmp_path, PR_ENV))
+    assert frag.status == Status.warning
+    assert frag.summary == "none new · 1 already on `origin/main`"
+    archive = next(cmd for cmd, _ in calls if cmd[0] == "git")
+    assert "archive" in archive and archive[-1] == "origin/main"
+    restore = next(cmd for cmd, _ in calls if cmd[:2] == ["dotnet", "restore"])
+    assert restore == ["dotnet", "restore", "redux.slnx"]
+
+
+def test_audit_fails_only_on_what_the_pr_adds(tmp_path, monkeypatch):
+    fake, _ = _dotnet_auditor(
+        _dotnet_doc(("Newtonsoft.Json", "GHSA-a"), ("System.Text.Json", "GHSA-b")),
+        _dotnet_doc(("newtonsoft.json", "GHSA-a")),
+    )
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = DotnetEngine({}).audit(_dotnet_repo(tmp_path, PR_ENV))
+    assert frag.status == Status.failure
+    assert frag.summary == "1 new · 1 already on `origin/main`"
+    assert frag.findings[0].location == "System.Text.Json@1.0.0"
+
+
+def test_audit_base_export_failure_falls_back_to_strict(tmp_path, monkeypatch):
+    fake, _ = _dotnet_auditor(
+        _dotnet_doc(("Newtonsoft.Json", "GHSA-a")), None, archive_ok=False
+    )
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = DotnetEngine({}).audit(_dotnet_repo(tmp_path, PR_ENV))
+    assert frag.status == Status.failure
+    assert frag.summary == "1 high · could not read `origin/main` to compare"
+
+
+def test_audit_base_restore_failure_falls_back_to_strict(tmp_path, monkeypatch):
+    fake, calls = _dotnet_auditor(
+        _dotnet_doc(("Newtonsoft.Json", "GHSA-a")), None, restore_ok=False
+    )
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = DotnetEngine({}).audit(_dotnet_repo(tmp_path, PR_ENV))
+    assert frag.status == Status.failure
+    assert "could not read" in frag.summary
+    assert sum(cmd[:2] == ["dotnet", "list"] for cmd, _ in calls) == 1

@@ -411,3 +411,132 @@ def test_unit_test_zero_counts_are_not_reported(tmp_path, monkeypatch):
     monkeypatch.setattr(basemod, "run", _fixed(0, "ℹ pass 3\nℹ fail 0\n"))
     frag = NpmEngine({}).unit_test(_ctx(tmp_path))
     assert frag.summary == "3 passed"
+
+
+# ── audit against the base branch (#14) ──────────────────────────────────────
+
+GHSA_A = "https://github.com/advisories/GHSA-aaaa"
+GHSA_B = "https://github.com/advisories/GHSA-bbbb"
+
+
+def _npm_doc(**packages):
+    """`name=[advisory urls]`; an empty list means flagged only through another package."""
+    vulnerabilities = {}
+    for name, urls in packages.items():
+        vulnerabilities[name] = {
+            "name": name,
+            "severity": "high",
+            "range": "<9",
+            "via": (
+                [
+                    {"title": f"{name} bug", "url": url, "severity": "high"}
+                    for url in urls
+                ]
+                or ["other-pkg"]
+            ),
+        }
+    return json.dumps({"vulnerabilities": vulnerabilities})
+
+
+def _npm_auditor(head, base, git_ok=True):
+    """Fake `run`: npm audit answers by directory. The repo gets `head`, the scratch copy of
+    the base lockfile gets `base`."""
+    calls = []
+
+    def _run(cmd, cwd, **_kwargs):
+        calls.append((cmd, cwd))
+        if cmd[0] == "git":
+            return CmdResult(
+                rc=0 if git_ok else 128, out="{}", duration_s=0.0, err="fatal: bad ref"
+            )
+        document = head if cwd.name == "repo" else base
+        return CmdResult(rc=1, out=document, duration_s=0.1)
+
+    return _run, calls
+
+
+def _npm_repo(tmp_path, env):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    return RunContext(cwd=repo, is_github=False, env=env)
+
+
+PR_ENV = {"GITHUB_BASE_REF": "main"}
+
+
+def test_audit_finding_per_advisory(tmp_path, monkeypatch):
+    monkeypatch.setattr(basemod, "run", _fixed(1, _npm_doc(axios=[GHSA_A, GHSA_B])))
+    frag = NpmEngine({}).audit(_ctx(tmp_path))
+    assert sorted(f.rule for f in frag.findings) == [GHSA_A, GHSA_B]
+    assert frag.summary == "2 high"
+
+
+def test_audit_without_base_stays_strict(tmp_path, monkeypatch):
+    fake, calls = _npm_auditor(_npm_doc(axios=[GHSA_A]), base=None)
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = NpmEngine({}).audit(_npm_repo(tmp_path, {}))
+    assert frag.status == Status.failure
+    assert frag.summary == "1 high"
+    assert not any(cmd[0] == "git" for cmd, _ in calls)
+
+
+def test_audit_partial_fix_passes_with_warning(tmp_path, monkeypatch):
+    # main: axios has A and B, lodash has A. The PR fixes lodash only.
+    fake, calls = _npm_auditor(
+        _npm_doc(axios=[GHSA_A, GHSA_B]),
+        _npm_doc(axios=[GHSA_A, GHSA_B], lodash=[GHSA_A]),
+    )
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = NpmEngine({}).audit(_npm_repo(tmp_path, PR_ENV))
+    assert frag.status == Status.warning
+    assert frag.summary == "none new · 2 already on `origin/main`"
+    assert {f.severity for f in frag.findings} == {"warning"}
+    shown = [cmd[-1] for cmd, _ in calls if cmd[0] == "git"]
+    assert shown == ["origin/main:package.json", "origin/main:package-lock.json"]
+    audits = [cmd for cmd, _ in calls if cmd[0] == "npm"]
+    assert audits == [["npm", "audit", "--omit=dev", "--json"]] * 2
+
+
+def test_audit_fixing_one_of_a_packages_advisories_adds_nothing(tmp_path, monkeypatch):
+    # Per-package findings keyed on the first advisory would call B "new" here.
+    fake, _ = _npm_auditor(_npm_doc(axios=[GHSA_B]), _npm_doc(axios=[GHSA_A, GHSA_B]))
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = NpmEngine({}).audit(_npm_repo(tmp_path, PR_ENV))
+    assert frag.status == Status.warning
+
+
+def test_audit_fails_only_on_what_the_pr_adds(tmp_path, monkeypatch):
+    fake, _ = _npm_auditor(
+        _npm_doc(axios=[GHSA_A], **{"@scope/pkg": [GHSA_B]}), _npm_doc(axios=[GHSA_A])
+    )
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = NpmEngine({}).audit(_npm_repo(tmp_path, PR_ENV))
+    assert frag.status == Status.failure
+    assert frag.summary == "1 new · 1 already on `origin/main`"
+    new, old = frag.findings
+    assert (new.location, new.severity) == ("@scope/pkg@<9", "high")
+    assert old.message == "axios bug (already on `origin/main`)"
+
+
+def test_audit_indirect_package_matches_on_its_via(tmp_path, monkeypatch):
+    fake, _ = _npm_auditor(_npm_doc(wrapper=[]), _npm_doc(wrapper=[]))
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = NpmEngine({}).audit(_npm_repo(tmp_path, PR_ENV))
+    assert frag.status == Status.warning
+    assert frag.findings[0].message.startswith("vulnerable via `other-pkg`")
+
+
+def test_audit_unreadable_base_falls_back_to_strict(tmp_path, monkeypatch):
+    fake, _ = _npm_auditor(_npm_doc(axios=[GHSA_A]), base=None, git_ok=False)
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = NpmEngine({}).audit(_npm_repo(tmp_path, PR_ENV))
+    assert frag.status == Status.failure
+    assert frag.summary == "1 high · could not read `origin/main` to compare"
+
+
+def test_audit_unparseable_base_falls_back_to_strict(tmp_path, monkeypatch):
+    fake, _ = _npm_auditor(_npm_doc(axios=[GHSA_A]), base="npm ERR! no lockfile")
+    monkeypatch.setattr(basemod, "run", fake)
+    frag = NpmEngine({}).audit(_npm_repo(tmp_path, PR_ENV))
+    assert frag.status == Status.failure
+    assert "could not read `origin/main`" in frag.summary

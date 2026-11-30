@@ -57,14 +57,17 @@ no `lint` module that branches on language.
 | `npm` | Node (npm audit, biome, eslint, tsc) | `Redux_GUI` | implemented |
 | `dotnet` | .NET SDK (`dotnet list package`/`format`/`build`/`test`) | `Redux` | implemented |
 
-The `uv` engine's **`audit` compares a pull request with its target branch.** pip-audit checks
-against today's advisories, so a full audit fails every open PR the day a new CVE lands on any
-package, and a PR that fixes one of two vulnerable packages can never go green. Instead the audit
-runs twice in the same job, on the PR and on the target branch's lockfile, and fails only on
-advisories the PR's dependency changes add. An advisory both sides have, including one published
-this morning, is listed as a warning, not hidden. With no base (a push to `main`, a local run
-without `RBS_AUDIT_BASE`, or a base it cannot read) the audit stays strict, so `push` still never
-publishes a vulnerable image.
+**Every engine's `audit` compares a pull request with its target branch.** pip-audit, npm audit and
+NuGet all check against today's advisories, so a full audit fails every open PR the day a new CVE
+lands on any package, and a PR that fixes one of two vulnerable packages can never go green. Instead
+the audit runs twice in the same job, on the PR and on the target branch, and fails only on
+advisories the PR's dependency changes add. Findings match on package + advisory, never version. The
+base is `uv.lock` + `pyproject.toml` for `uv`, `package.json` + `package-lock.json` for `npm` (npm
+audit needs no install), and for `dotnet` the whole tree at the base (`git archive`), restored,
+since NuGet's graph spans every project file and the props they import. An advisory both sides have,
+including one published this morning, is listed as a warning, not hidden. With no base (a push to
+`main`, a local run without `RBS_AUDIT_BASE`, or a base it cannot read) the audit stays strict, so
+`push` still never publishes a vulnerable image.
 
 Two things the `npm` engine does deliberately:
 
@@ -271,7 +274,7 @@ Useful flags and variables:
 | `report --soft` | Render the report but exit 0 even if an operation failed |
 | `push --dry-run` / `ci --dry-run` | Rehearse `push` from any branch or laptop: log in and tag, never push |
 | `RBS_REPORT_DIR` | Where fragments are written (default `./.rbs/report`) |
-| `RBS_AUDIT_BASE` | Git ref the `uv` audit compares against (e.g. `origin/main`); in CI a PR's target branch is used |
+| `RBS_AUDIT_BASE` | Git ref `audit` compares against (e.g. `origin/main`); in CI a PR's target branch is used |
 
 ---
 
