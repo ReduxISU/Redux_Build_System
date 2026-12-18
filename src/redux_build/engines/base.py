@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 
 from redux_build import docker, stack
 from redux_build.context import RunContext
@@ -253,6 +256,78 @@ class Engine:
                     return total
         return total
 
+    def _audit_against_base(
+        self,
+        ctx: RunContext,
+        result: CmdResult,
+        head: list[Finding],
+        strict_summary: Callable[[list[Finding]], str],
+        base_findings: Callable[[str], list[Finding] | None],
+    ) -> Fragment:
+        """Gate an audit on what a pull request adds, not on everything that is known (#14).
+
+        Advisory feeds are live, so a full audit fails every open PR the day any dependency gets
+        a new advisory, and a PR that fixes one of two vulnerable packages can never go green.
+        Both sides are audited in the same run, so a fresh advisory lands on both and counts as
+        already there. Only head findings the base lacks fail; the rest stay visible as
+        warnings. With no base ref, or one that cannot be audited, the audit stays strict.
+
+        Findings match on package name + `rule` (the advisory), never version: moving between
+        two vulnerable versions adds nothing.
+        """
+        head = _unique(head)
+        if not head:
+            # The caller has already decided this side ran cleanly; a tool error with no
+            # findings is its to report.
+            return self._fragment(
+                "audit", ctx, result, "no known vulnerabilities", status=Status.success
+            )
+        ref = ctx.audit_base
+        base = base_findings(ref) if ref else None
+        if base is None:
+            summary = strict_summary(head)
+            if ref:
+                summary += f" · could not read `{ref}` to compare"
+            return self._fragment("audit", ctx, result, summary, head, Status.failure)
+
+        known = {_advisory(finding) for finding in base}
+        new = [finding for finding in head if _advisory(finding) not in known]
+        old = [
+            replace(
+                finding,
+                severity="warning",
+                message=f"{finding.message} (already on `{ref}`)",
+            )
+            for finding in head
+            if _advisory(finding) in known
+        ]
+        already = f"{len(old)} already on `{ref}`"
+        if new:
+            summary = f"{len(new)} new" + (f" · {already}" if old else "")
+            return self._fragment(
+                "audit", ctx, result, summary, new + old, Status.failure
+            )
+        return self._fragment(
+            "audit", ctx, result, f"none new · {already}", old, Status.warning
+        )
+
+    def _show(self, ctx: RunContext, ref: str, name: str, into: Path) -> bool:
+        """Copy one file as it is at `ref` into `into`. False (and why, on stdout) when git
+        cannot produce it — the caller then falls back to the strict audit."""
+        # In CI the checkout belongs to the runner's user, not the devcontainer's, and git
+        # refuses an unowned repo unless told it is safe.
+        shown = self._exec(
+            ["git", "-c", "safe.directory=*", "show", f"{ref}:{name}"],
+            ctx,
+            echo=False,
+            merge_stderr=False,
+        )
+        if not shown.ok:
+            print(f"rbs: cannot read {name} at {ref}: {shown.err.strip()}")
+            return False
+        (into / name).write_text(shown.out, encoding="utf-8")
+        return True
+
     def run_operation(self, operation: str, ctx: RunContext) -> Fragment:
         return getattr(self, operation.replace("-", "_"))(ctx)
 
@@ -299,6 +374,21 @@ class Engine:
             findings=findings or [],
             metrics=metrics or {},
         )
+
+
+def _advisory(finding: Finding) -> tuple[str, str]:
+    """(package, advisory) for an audit finding whose location is `name@version`. rsplit keeps
+    a scoped npm name (`@scope/pkg@1.0`) whole."""
+    return (finding.location.rsplit("@", 1)[0].lower(), finding.rule)
+
+
+def _unique(findings: list[Finding]) -> list[Finding]:
+    """One finding per (location, advisory): `dotnet list package` repeats a transitive
+    package once per project and framework that pulls it in."""
+    seen: dict[tuple[str, str], Finding] = {}
+    for finding in findings:
+        seen.setdefault((finding.location, finding.rule), finding)
+    return list(seen.values())
 
 
 def _push_gate(ctx: RunContext, branch: str) -> str:
