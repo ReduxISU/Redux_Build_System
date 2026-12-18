@@ -18,6 +18,8 @@ for pin in pins:
         pass  # a pin for another platform (colorama on Windows)
 assert 'typer' in ' '.join(pins) and not wrong, wrong
 "
-check "runs as the non-root user" bash -c "[ \"\$(id -u)\" -ne 0 ] && rbs --version"
+# Images with a non-root user (base:ubuntu's vscode) run the tests as that user. Root-only images
+# (dotnet/sdk) run them as root, so there the check switches to nobody to prove other users can run rbs.
+check "a non-root user can run rbs" bash -c "if [ \"\$(id -u)\" -ne 0 ]; then rbs --version; else su -s /bin/sh nobody -c 'rbs --version'; fi"
 
 reportResults
