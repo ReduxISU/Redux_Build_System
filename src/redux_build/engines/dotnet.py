@@ -259,12 +259,18 @@ def _coverage(results: Path) -> float | None:
     return 100 * covered / valid if valid else None
 
 
+# One line per test project: "Passed!  - Failed:     0, Passed:   680, Skipped:     0, Total:   680, Duration: 4 s"
+_RESULT_LINE = re.compile(r"^\s*(?:Passed|Failed|Skipped)!\s+-\s+(.*)$", re.MULTILINE)
+
+
 def _test_summary(out: str) -> str:
-    # "Passed!  - Failed:     0, Passed:   680, Skipped:     0, Total:   680, Duration: 4 s"
+    # A solution with several test projects prints one result line each, so the counts are summed (#24).
+    lines = _RESULT_LINE.findall(out)
     parts = []
     for label in ("Failed", "Passed", "Skipped"):
-        match = re.search(rf"{label}:\s+(\d+)", out)
-        count = int(match.group(1)) if match else 0
+        count = sum(
+            int(n) for line in lines for n in re.findall(rf"\b{label}:\s+(\d+)", line)
+        )
         if count:
             parts.append(f"{count} {label.lower()}")
     return " · ".join(parts) if parts else "no tests reported"

@@ -271,6 +271,22 @@ def test_unit_test_reports_failures_first(tmp_path, monkeypatch):
     assert frag.summary == "3 failed · 677 passed · 2 skipped"
 
 
+def test_unit_test_sums_every_test_project(tmp_path, monkeypatch):
+    # #24: one result line per project; the first to finish used to be the whole summary.
+    out = (
+        "Passed!  - Failed:     0, Passed:    13, Skipped:     0, Total:    13, "
+        "Duration: 280 ms - Redux.Library.Tests.dll (net10.0)\n"
+        "  Failed redux_tests.Example_Tests.Something [5 ms]\n"
+        "  Error Message:\n   Expected Failed: 1 but saw Passed: 2\n"
+        "Failed!  - Failed:    12, Passed:  7164, Skipped:     1, Total:  7177, "
+        "Duration: 2 m 19 s - redux-tests.dll (net10.0)\n"
+    )
+    monkeypatch.setattr(basemod, "run", _fixed(1, out))
+    frag = DotnetEngine({}).unit_test(_ctx(tmp_path))
+    assert frag.status == Status.failure
+    assert frag.summary == "12 failed · 7177 passed · 1 skipped"
+
+
 def test_unit_test_with_no_recognisable_output(tmp_path, monkeypatch):
     monkeypatch.setattr(basemod, "run", _fixed(1, "crashed"))
     frag = DotnetEngine({}).unit_test(_ctx(tmp_path))
